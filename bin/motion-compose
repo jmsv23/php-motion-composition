@@ -1,0 +1,180 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+use JmFenixDev\MotionComposition\Audio\FfprobeAudioProbe;
+use JmFenixDev\MotionComposition\Bundle\BundleLinter;
+use JmFenixDev\MotionComposition\CompositionLoader;
+use JmFenixDev\MotionComposition\CompositionRenderer;
+use JmFenixDev\MotionComposition\Exception\InvalidCompositionException;
+use JmFenixDev\MotionComposition\Kit\Catalog;
+use JmFenixDev\MotionComposition\Kit\Kit;
+use JmFenixDev\MotionComposition\Kit\Theme;
+use JmFenixDev\MotionComposition\Kit\VideoTemplate;
+use JmFenixDev\MotionEngine\Exception\RenderException;
+use JmFenixDev\MotionEngine\RenderOptions;
+use JmFenixDev\MotionEngine\Renderer;
+
+$autoloaders = [
+    $GLOBALS['_composer_autoload_path'] ?? null, // run through vendor/bin
+    __DIR__ . '/../vendor/autoload.php',         // this package installed on its own
+    __DIR__ . '/../../../vendor/autoload.php',   // monorepo root
+    __DIR__ . '/../../../autoload.php',          // installed in vendor/jmfenixdev/
+];
+foreach ($autoloaders as $autoloader) {
+    if ($autoloader !== null && is_file($autoloader)) {
+        require $autoloader;
+        break;
+    }
+}
+if (!class_exists(CompositionRenderer::class)) {
+    fwrite(STDERR, "Could not find the Composer autoloader. Run composer install.\n");
+    exit(1);
+}
+
+const USAGE = <<<'TXT'
+Usage:
+  motion-compose render <composition.json> <out.mp4> [options]
+  motion-compose timing <composition.json> [--ffprobe=<path>]
+  motion-compose bundle <composition.json> <dir> [--ffprobe=<path>] [--ffmpeg=<path>]
+  motion-compose lint <page-dir> [--ignore=<glob>,...]
+  motion-compose catalog [--theme=<name|dir>] [--template=<file.yml>] [--scenes=<dir>,...] [--json]
+
+  render  Times scenes from their narration clips, mixes narration + music,
+          lints and bundles the page, renders it with php-motion-engine and
+          writes WebVTT captions next to the MP4 (same name, .vtt).
+  timing  Prints scene windows and cue times; the page data as JSON on stdout.
+  bundle  Writes the page Chrome would render (and audio.wav) to <dir>, without
+          rendering: open <dir>/index.html to inspect it.
+  lint    Checks a page for things that animate outside seek(t).
+  catalog Lists the scene types (fields, cues), icons, grounds and transitions
+          of a theme (default: the built-in "default"), and a template's slots.
+
+Render options:
+  --workers=<n>        Chrome processes capturing in parallel (default 1).
+  --quality=<1-100>    JPEG quality of captured frames (default 92).
+  --crf=<n>            x264 CRF (default 20).
+  --preset=<name>      x264 preset (default medium).
+  --chrome=<path>      Chrome/Chromium binary (default $CHROME_PATH or chromium).
+  --ffmpeg=<path>      ffmpeg binary (default ffmpeg).
+  --ffprobe=<path>     ffprobe binary (default ffprobe).
+  --raf                Wait one requestAnimationFrame per frame (canvas/WebGL pages).
+  --no-lint            Render even if the page animates outside seek(t).
+  --keep               Keep the work directory (bundle + audio mix) after success.
+
+Size, fps and duration come from the composition.
+
+TXT;
+
+$positional = [];
+$opts = [];
+foreach (array_slice($argv, 1) as $arg) {
+    if (str_starts_with($arg, '--')) {
+        [$name, $value] = array_pad(explode('=', substr($arg, 2), 2), 2, 'true');
+        $opts[$name] = $value;
+    } else {
+        $positional[] = $arg;
+    }
+}
+$command = $positional[0] ?? null;
+
+$expected = ['render' => 3, 'timing' => 2, 'bundle' => 3, 'lint' => 2, 'catalog' => 1];
+if (isset($opts['help']) || !isset($expected[$command]) || count($positional) !== $expected[$command]) {
+    fwrite(isset($opts['help']) ? STDOUT : STDERR, USAGE);
+    exit(isset($opts['help']) ? 0 : 1);
+}
+
+$known = [
+    'render' => ['workers', 'quality', 'crf', 'preset', 'chrome', 'ffmpeg', 'ffprobe', 'raf', 'no-lint', 'keep'],
+    'timing' => ['ffprobe'],
+    'bundle' => ['ffprobe', 'ffmpeg'],
+    'lint' => ['ignore'],
+    'catalog' => ['theme', 'template', 'scenes', 'json'],
+][$command];
+foreach (array_diff(array_keys($opts), $known) as $unknown) {
+    fwrite(STDERR, "Unknown option --$unknown for $command\n\n" . USAGE);
+    exit(1);
+}
+
+$composer = new CompositionRenderer(new Renderer(), new FfprobeAudioProbe($opts['ffprobe'] ?? 'ffprobe'));
+
+try {
+    if ($command === 'lint') {
+        $problems = (new BundleLinter())->lint($positional[1], isset($opts['ignore']) ? explode(',', $opts['ignore']) : []);
+        foreach ($problems as $problem) {
+            fwrite(STDOUT, $problem . "\n");
+        }
+        fwrite(STDERR, $problems === [] ? "No problems.\n" : count($problems) . " problem(s).\n");
+        exit($problems === [] ? 0 : 1);
+    }
+
+    if ($command === 'catalog') {
+        $template = isset($opts['template']) ? VideoTemplate::load($opts['template']) : null;
+        $themeRef = $opts['theme'] ?? $template?->theme ?? 'default';
+        $themeDir = Theme::resolve($themeRef, (string) getcwd());
+        if ($themeDir === null) {
+            throw new InvalidCompositionException([sprintf('theme: %s is not a built-in theme or a directory with theme.json', $themeRef)]);
+        }
+        $scenes = isset($opts['scenes']) ? array_map(static fn (string $d): string => (string) realpath($d), explode(',', $opts['scenes'])) : [];
+        $catalog = new Catalog(Kit::forTheme(Theme::load($themeDir), [...($template->sceneDirs ?? []), ...$scenes], $template));
+        fwrite(STDOUT, isset($opts['json'])
+            ? json_encode($catalog->toArray(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n"
+            : $catalog->toText());
+        exit(0);
+    }
+
+    if ($command === 'bundle') {
+        $timeline = $composer->bundle($positional[1], $positional[2], $opts['ffmpeg'] ?? 'ffmpeg');
+        fprintf(STDOUT, "%s/index.html  (%d scenes, %.3fs)\n", rtrim($positional[2], '/'), count($timeline->scenes), $timeline->duration);
+        exit(0);
+    }
+
+    if ($command === 'timing') {
+        $timeline = $composer->timeline($positional[1]);
+        foreach ($timeline->scenes as $s) {
+            fprintf(
+                STDERR,
+                "%-14s %7.3f → %7.3f  (on screen to %7.3f)%s%s\n",
+                $s->scene->id,
+                $s->start,
+                $s->next,
+                $s->end,
+                $s->voiceStart !== null ? sprintf('  voice %.3f–%.3f', $s->voiceStart, $s->voiceEnd) : '',
+                $s->cues !== [] ? '  cues ' . json_encode($s->cues) : '',
+            );
+        }
+        fprintf(STDERR, "duration %.3fs, %d frames\n", $timeline->duration, $timeline->frames());
+        fwrite(STDOUT, json_encode($timeline->pageData(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n");
+        exit(0);
+    }
+
+    $result = $composer->render(
+        $positional[1],
+        $positional[2],
+        new RenderOptions(
+            jpegQuality: (int) ($opts['quality'] ?? 92),
+            crf: (int) ($opts['crf'] ?? 20),
+            preset: $opts['preset'] ?? 'medium',
+            chromeBinary: $opts['chrome'] ?? (getenv('CHROME_PATH') ?: 'chromium'),
+            ffmpegBinary: $opts['ffmpeg'] ?? 'ffmpeg',
+            waitAnimationFrame: isset($opts['raf']),
+            onProgress: RenderOptions::cliProgress(STDERR),
+            workers: (int) ($opts['workers'] ?? 1),
+        ),
+        lint: !isset($opts['no-lint']),
+        keepWorkDir: isset($opts['keep']),
+    );
+} catch (RenderException | InvalidArgumentException $e) {
+    fwrite(STDERR, "\nFailed: " . $e->getMessage() . "\n");
+    exit(1);
+}
+
+fwrite(STDOUT, $result->render->summary() . "\n");
+fprintf(STDOUT, "  %d scenes, audio mix %.1fs, total %.1fs\n", count($result->timeline->scenes), $result->mixSeconds, $result->elapsedSeconds);
+if ($result->captionsPath !== null) {
+    fprintf(STDOUT, "  captions: %s\n", $result->captionsPath);
+}
+if ($result->workDir !== null) {
+    fprintf(STDOUT, "  work directory: %s\n", $result->workDir);
+}
